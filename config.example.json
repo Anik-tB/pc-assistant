@@ -1,40 +1,39 @@
 {
   "ai": {
-    "provider": "openai",
-    "api_key": "your-openai-api-key-here",
-    "model": "gpt-4",
-    "endpoint": "https://api.openai.com/v1/chat/completions",
-    "temperature": 0.3,
-    "max_tokens": 500
+    "provider": "none",
+    "api_key": "",
+    "model": "",
+    "base_url": ""
   },
-  "gemini": {
-    "api_key": "your-gemini-api-key-here",
-    "model": "gemini-pro"
+  "files": {
+    "allowed_dirs": ["~"]
   },
-  "monitoring": {
-    "interval_seconds": 5,
-    "enable_background": true
+  "alerts": {
+    "enabled": true,
+    "cpu_temp": 88,
+    "ram_percent": 92,
+    "disk_percent": 92,
+    "battery_percent": 15
   },
-  "command": {
-    "timeout_seconds": 30,
-    "require_confirmation": true,
-    "dangerous_commands": ["shutdown", "reboot", "delete", "kill", "format"]
+  "web": {
+    "host": "127.0.0.1",
+    "port": 8000
   },
-  "file_scanner": {
-    "max_results": 1000,
-    "enable_indexing": false,
-    "excluded_dirs": ["node_modules", ".git", "AppData", "Windows"]
+  "plugins": {
+    "email": {
+      "address": "",
+      "password": "",
+      "imap_host": "",
+      "smtp_host": "",
+      "smtp_port": 465
+    },
+    "home_assistant": {
+      "url": "",
+      "token": ""
+    }
   },
-  "database": {
-    "path": "./data/commands.db"
-  },
-  "logging": {
-    "level": "INFO",
-    "file": "./logs/assistant.log"
-  },
-  "ui": {
-    "theme": "dark",
-    "show_system_stats": true,
-    "command_history_size": 50
+  "voice": {
+    "wake_word": "hey assistant",
+    "language": "en-US"
   }
 }

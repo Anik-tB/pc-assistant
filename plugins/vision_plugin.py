@@ -1,62 +1,66 @@
-"""
-Screen Vision Plugin
-Captures screen and provides it for AI analysis
-"""
+"""Pictures of the screen: saved as a file, or described by the AI."""
 
-from modules.plugin_manager import PluginBase
-from typing import Dict, Any
 import base64
-import os
 import io
+import os
+import subprocess
+from datetime import datetime
+from pathlib import Path
+
+from modules.plugin_manager import Param, PluginBase, Tool, ToolError
+
 
 class VisionPlugin(PluginBase):
-    """Plugin for capturing screen for AI vision analysis"""
-
-    name = "Screen Vision"
-    version = "1.0.0"
-    author = "PC Assistant Team"
-    description = "Capture screenshots for AI multimodal analysis"
+    name = "Screen"
+    version = "2.0.0"
+    description = "Takes screenshots and answers questions about the screen"
 
     def initialize(self) -> bool:
-        """Initialize the plugin"""
         try:
-            import mss
-            from PIL import Image
-            self.mss = mss
-            self.Image = Image
-            return True
+            import PIL.Image  # noqa: F401
         except ImportError:
-            print("Vision plugin requires mss and Pillow. Run: pip install mss Pillow")
+            self.reason = "Pillow is not installed"
             return False
+        return True
 
-    def register_commands(self) -> Dict[str, callable]:
-        return {
-            "take_screenshot_base64": self.take_screenshot_base64
-        }
+    def tools(self):
+        return [
+            Tool("take_screenshot", "Saves a picture of the screen", self.save, confirm=False),
+            Tool("look_at_screen", "Looks at the screen and answers a question about it", self.look,
+                 {"question": Param("what to find out")}, confirm=True,
+                 summary=lambda a: f"Send a picture of your whole screen to the AI ({self.assistant.ai.provider})?"),
+        ]
 
-    def take_screenshot_base64(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Takes a screenshot of the main monitor and returns it as a base64 encoded jpeg.
-        """
+    def _grab(self):
+        from PIL import Image
+        system = self.assistant.system
+        if system.system == "linux" and os.environ.get("WAYLAND_DISPLAY"):
+            if not system.which("grim"):
+                raise ToolError("grim is needed for screenshots on Wayland")
+            done = subprocess.run(["grim", "-"], capture_output=True, timeout=15)
+            if done.returncode:
+                raise ToolError("The screenshot was not possible")
+            return Image.open(io.BytesIO(done.stdout)).convert("RGB")
+        import mss
         try:
-            with self.mss.mss() as sct:
-                monitor = sct.monitors[1]  # primary monitor
-                sct_img = sct.grab(monitor)
-                
-                img = self.Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
-                
-                # Compress to save tokens
-                img.thumbnail((1024, 1024))
-                
-                buffer = io.BytesIO()
-                img.save(buffer, format="JPEG", quality=75)
-                img_str = base64.b64encode(buffer.getvalue()).decode("utf-8")
-                
-                return {
-                    "success": True, 
-                    "message": "Screenshot captured",
-                    "output": img_str, # base64 string
-                    "mime_type": "image/jpeg"
-                }
-        except Exception as e:
-            return {"success": False, "error": str(e)}
+            with mss.mss() as screen:
+                shot = screen.grab(screen.monitors[0])
+                return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+        except mss.ScreenShotError:
+            raise ToolError("The screenshot was not possible") from None
+
+    def save(self) -> str:
+        folder = Path.home() / "Pictures" / "Screenshots"
+        folder.mkdir(parents=True, exist_ok=True)
+        file = folder / f"screenshot-{datetime.now():%Y-%m-%d-%H%M%S}.png"
+        self._grab().save(file)
+        return f"Saved {file}"
+
+    def look(self, question: str) -> str:
+        if self.assistant.ai.missing:
+            raise ToolError(self.assistant.ai.missing)
+        image = self._grab()
+        image.thumbnail((1600, 1600))
+        buffer = io.BytesIO()
+        image.save(buffer, format="JPEG", quality=80)
+        return self.assistant.ai.look(question, base64.b64encode(buffer.getvalue()).decode())

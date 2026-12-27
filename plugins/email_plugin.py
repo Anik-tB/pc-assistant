@@ -1,51 +1,82 @@
-"""
-Email Control Plugin (Template)
-Reads and sends emails
-"""
+"""Reads new e-mails (IMAP) and sends e-mails (SMTP), always encrypted."""
 
-from modules.plugin_manager import PluginBase
-from typing import Dict, Any
+import email
+import email.policy
+import imaplib
+import re
+import smtplib
+import ssl
+from email.message import EmailMessage
+
+from modules.plugin_manager import Param, PluginBase, Tool, ToolError
+
+ADDRESS = re.compile(r"[^@\s,;<>]{1,64}@[^@\s,;<>]{1,255}")
+
 
 class EmailPlugin(PluginBase):
-    """Plugin for email operations"""
-
-    name = "Email Controller"
-    version = "1.0.0"
-    author = "PC Assistant Team"
-    description = "Read and send emails. (Template - Requires credentials setup)"
+    name = "E-mail"
+    version = "2.0.0"
+    description = "Shows new e-mails and sends e-mails"
 
     def initialize(self) -> bool:
-        """Initialize the plugin"""
-        # Load your credentials from config or env here
-        self.enabled = False # Set to True once configured
-        return True
+        missing = [k for k in ("address", "password", "imap_host", "smtp_host") if not self.config.get(k)]
+        if missing:
+            self.reason = "Missing in the settings: " + ", ".join(f"plugins.email.{k}" for k in missing)
+        return not missing
 
-    def register_commands(self) -> Dict[str, callable]:
-        return {
-            "read_latest_emails": self.read_emails,
-            "send_email": self.send_email
-        }
+    def tools(self):
+        return [
+            Tool("read_new_emails", "Shows sender, subject and beginning of unread e-mails", self.read,
+                 {"limit": Param("1 to 20", "integer", False)}),
+            Tool("send_email", "Sends an e-mail", self.send,
+                 {"to": Param("one address"), "subject": Param("subject"), "body": Param("text")}, confirm=True,
+                 summary=lambda a: f"Send this e-mail to {a['to']}?\n\n{a['subject']}\n\n{a['body']}"),
+        ]
 
-    def read_emails(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Read latest unread emails"""
-        if not self.enabled:
-            return {"success": False, "error": "Email plugin not configured. Please add your IMAP credentials."}
-        
-        limit = params.get("limit", 5)
-        # TODO: Implement IMAP email reading here
-        return {"success": True, "output": f"Mock: Reading {limit} emails."}
+    def read(self, limit: int = 5) -> str:
+        limit = max(1, min(limit, 20))
+        try:
+            with imaplib.IMAP4_SSL(self.config["imap_host"], int(self.config.get("imap_port", 993)),
+                                   ssl_context=ssl.create_default_context(), timeout=20) as box:
+                box.login(self.config["address"], self.config["password"])
+                box.select("INBOX", readonly=True)  # reading must not mark them as read
+                numbers = box.search(None, "UNSEEN")[1][0].split()
+                lines = []
+                for number in reversed(numbers[-limit:]):
+                    data = box.fetch(number, "(BODY.PEEK[]<0.60000>)")[1]
+                    lines.append(self._summary(data[0][1]))
+        except (imaplib.IMAP4.error, OSError) as e:
+            raise ToolError(f"The mailbox cannot be read: {e}") from None
+        return f"{len(numbers)} unread" + "".join(f"\n\n{line}" for line in lines)
 
-    def send_email(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Send an email"""
-        if not self.enabled:
-            return {"success": False, "error": "Email plugin not configured. Please add your SMTP credentials."}
-            
-        to_addr = params.get("to")
-        subject = params.get("subject", "No Subject")
-        body = params.get("body", "")
-        
-        if not to_addr:
-            return {"success": False, "error": "Missing 'to' address"}
-            
-        # TODO: Implement SMTP email sending here
-        return {"success": True, "message": f"Mock: Sent email to {to_addr}"}
+    @staticmethod
+    def _summary(raw: bytes) -> str:
+        message = email.message_from_bytes(raw, policy=email.policy.default)
+        part = message.get_body(preferencelist=("plain",))
+        try:
+            text = " ".join(part.get_content().split())[:300] if part else ""
+        except (LookupError, ValueError):
+            text = ""
+        return f"From: {message['from']}\nSubject: {message['subject']}\n{text}"
+
+    def send(self, to: str, subject: str, body: str) -> str:
+        if not ADDRESS.fullmatch(to):
+            raise ToolError("One correct address is needed")
+        message = EmailMessage()
+        message["From"], message["To"], message["Subject"] = self.config["address"], to, " ".join(subject.split())
+        message.set_content(body)
+        port = int(self.config.get("smtp_port", 465))
+        context = ssl.create_default_context()
+        try:
+            if port == 465:
+                server = smtplib.SMTP_SSL(self.config["smtp_host"], port, timeout=20, context=context)
+            else:
+                server = smtplib.SMTP(self.config["smtp_host"], port, timeout=20)
+            with server:
+                if port != 465:
+                    server.starttls(context=context)
+                server.login(self.config["address"], self.config["password"])
+                server.send_message(message)
+        except (smtplib.SMTPException, OSError) as e:
+            raise ToolError(f"The e-mail was not sent: {e}") from None
+        return f"Sent the e-mail to {to}"

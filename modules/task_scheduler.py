@@ -1,318 +1,130 @@
-"""
-Task Scheduler Module
-Advanced task scheduling with cron-like syntax
-"""
+"""Runs commands at a time, regularly, or once. Tasks survive a restart."""
 
+import logging
+import time
+from datetime import datetime, timedelta
+from typing import Any, Callable, Dict, List
+
+from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
-from apscheduler.triggers.interval import IntervalTrigger
 from apscheduler.triggers.date import DateTrigger
-from datetime import datetime, timedelta
-import sqlite3
-from typing import List, Dict, Any, Optional
-from pathlib import Path
+from apscheduler.triggers.interval import IntervalTrigger
+
+from .memory_store import MemoryStore
+from .tools import ToolError
+
+logger = logging.getLogger("pc_assistant")
+KINDS = ("cron", "interval", "once")
+SHORTEST = 60
 
 
 class TaskScheduler:
-    """Advanced task scheduler with cron support"""
+    def __init__(self, store: MemoryStore, run: Callable[[str, bool], Dict[str, Any]],
+                 finished: Callable[[Dict[str, Any], Dict[str, Any]], None] = lambda task, result: None) -> None:
+        """run gets the command and whether the user has approved actions that normally ask."""
+        self._store, self._run, self._finished = store, run, finished
+        self._scheduler = BackgroundScheduler(job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 3600})
 
-    def __init__(self, db_path: str = "./data/scheduler.db"):
-        """Initialize task scheduler"""
-        self.db_path = db_path
-        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    def start(self) -> None:
+        for task in self._store.tasks():
+            if task["enabled"]:
+                try:
+                    self._schedule(task)
+                except (ToolError, ValueError):
+                    logger.exception("Task %s cannot be planned", task["id"])
+        self._scheduler.start()
 
-        self.scheduler = BackgroundScheduler()
-        self.scheduler.start()
+    def stop(self) -> None:
+        if self._scheduler.running:
+            self._scheduler.shutdown(wait=False)
 
-        self._init_database()
-        self._load_tasks()
+    @staticmethod
+    def _trigger(kind: str, value: str) -> Any:
+        try:
+            if kind == "cron":
+                return CronTrigger.from_crontab(value)
+            if kind == "interval":
+                seconds = int(value)
+                if not SHORTEST <= seconds <= 366 * 86400:
+                    raise ToolError(f"The interval has to be at least {SHORTEST} seconds")
+                return IntervalTrigger(seconds=seconds)
+            if kind == "once":
+                return DateTrigger(run_date=datetime.fromtimestamp(float(value)).astimezone())
+        except ToolError:
+            raise
+        except (ValueError, OverflowError, OSError) as e:
+            raise ToolError(f"This time is not possible: {e}") from None
+        raise ToolError(f"The kind has to be one of {', '.join(KINDS)}")
 
-    def _init_database(self):
-        """Initialize scheduler database"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
+    def _schedule(self, task: Dict[str, Any]) -> None:
+        self._scheduler.add_job(self._execute, self._trigger(task["kind"], task["value"]), args=[task["id"]],
+                                id=str(task["id"]), replace_existing=True)
 
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS scheduled_tasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL UNIQUE,
-                command TEXT NOT NULL,
-                schedule_type TEXT NOT NULL,
-                schedule_value TEXT NOT NULL,
-                enabled BOOLEAN DEFAULT 1,
-                last_run INTEGER,
-                next_run INTEGER,
-                run_count INTEGER DEFAULT 0,
-                created_at INTEGER NOT NULL,
-                description TEXT
-            )
-        """)
+    def _unschedule(self, task_id: int) -> None:
+        try:
+            self._scheduler.remove_job(str(task_id))
+        except JobLookupError:
+            pass
 
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS task_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id INTEGER NOT NULL,
-                executed_at INTEGER NOT NULL,
-                success BOOLEAN NOT NULL,
-                output TEXT,
-                error TEXT,
-                duration_ms INTEGER,
-                FOREIGN KEY (task_id) REFERENCES scheduled_tasks(id)
-            )
-        """)
-
-        conn.commit()
-        conn.close()
-
-    def _load_tasks(self):
-        """Load tasks from database and schedule them"""
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-
-        cursor.execute("SELECT * FROM scheduled_tasks WHERE enabled = 1")
-        tasks = cursor.fetchall()
-
-        for task in tasks:
-            self._schedule_task(dict(task))
-
-        conn.close()
-
-    def _schedule_task(self, task: Dict[str, Any]):
-        """Schedule a task with APScheduler"""
-        task_id = task['id']
-        schedule_type = task['schedule_type']
-        schedule_value = task['schedule_value']
-
-        if schedule_type == 'cron':
-            # Parse cron expression
-            trigger = CronTrigger.from_crontab(schedule_value)
-        elif schedule_type == 'interval':
-            # Interval in seconds
-            trigger = IntervalTrigger(seconds=int(schedule_value))
-        elif schedule_type == 'once':
-            # One-time execution at specific datetime
-            trigger = DateTrigger(run_date=datetime.fromtimestamp(int(schedule_value)))
-        else:
+    def _execute(self, task_id: int) -> None:
+        task = self._store.task(task_id)
+        if not task or not task["enabled"]:
             return
-
-        self.scheduler.add_job(
-            func=self._execute_task,
-            trigger=trigger,
-            args=[task_id, task['command']],
-            id=f"task_{task_id}",
-            replace_existing=True
-        )
-
-    def _execute_task(self, task_id: int, command: str):
-        """Execute a scheduled task"""
-        from modules.command_processor import CommandProcessor
-        from utils.helpers import load_config
-
-        start_time = datetime.now()
-
         try:
-            # Execute command
-            config = load_config()
-            processor = CommandProcessor(config)
-            result = processor.process(command)
-
-            success = result.get('success', False)
-            output = result.get('output', '')
-            error = result.get('error', '')
-
+            result = self._run(task["command"], bool(task["approved"]))
         except Exception as e:
-            success = False
-            output = ''
-            error = str(e)
+            logger.exception("Task %s failed", task_id)
+            result = {"success": False, "message": f"{type(e).__name__}: {e}"}
+        self._store.task_ran(task_id, bool(result.get("success")), str(result.get("message", "")))
+        if task["kind"] == "once":
+            self._store.enable_task(task_id, False)
+        self._finished(task, result)
 
-        duration_ms = int((datetime.now() - start_time).total_seconds() * 1000)
+    # ----- for the user
 
-        # Log execution
-        self._log_execution(task_id, success, output, error, duration_ms)
+    def add(self, name: str, command: str, kind: str, value: str, approved: bool = False) -> Dict[str, Any]:
+        name, command, value = name.strip(), command.strip(), str(value).strip()
+        if not name or not command:
+            raise ToolError("A task needs a name and a command")
+        if len(name) > 100 or len(command) > 2000:
+            raise ToolError("The name or the command is too long")
+        self._trigger(kind, value)
+        if kind == "once" and float(value) <= time.time():
+            raise ToolError("This time is in the past")
+        task = self._store.task(self._store.add_task(name, command, kind, value, approved))
+        assert task
+        self._schedule(task)
+        return task
 
-        # Update task stats
-        self._update_task_stats(task_id)
+    def remind(self, minutes: float, text: str) -> str:
+        if not 0 < minutes <= 60 * 24 * 366:
+            raise ToolError("Choose a time between a few seconds and a year")
+        when = datetime.now() + timedelta(minutes=minutes)
+        self.add(f"Reminder: {text[:60]}", f"notify {text}", "once", str(when.timestamp()))
+        return f"I will remind you at {when:%H:%M}" + (f" on {when:%d %B}" if when.date() != datetime.now().date() else "")
 
-    def _log_execution(self, task_id: int, success: bool, output: str, error: str, duration_ms: int):
-        """Log task execution to history"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
+    def enable(self, task_id: int, enabled: bool) -> None:
+        task = self._store.task(task_id)
+        if not task:
+            raise ToolError("This task does not exist")
+        if enabled and task["kind"] == "once" and float(task["value"]) <= time.time():
+            raise ToolError("The time of this task is over")
+        self._store.enable_task(task_id, enabled)
+        if enabled:
+            self._schedule(task)
+        else:
+            self._unschedule(task_id)
 
-        cursor.execute("""
-            INSERT INTO task_history (task_id, executed_at, success, output, error, duration_ms)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (task_id, int(datetime.now().timestamp()), success, output, error, duration_ms))
+    def delete(self, task_id: int) -> None:
+        self._unschedule(task_id)
+        if not self._store.delete_task(task_id):
+            raise ToolError("This task does not exist")
 
-        conn.commit()
-        conn.close()
-
-    def _update_task_stats(self, task_id: int):
-        """Update task statistics"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-
-        now = int(datetime.now().timestamp())
-        cursor.execute("""
-            UPDATE scheduled_tasks
-            SET last_run = ?, run_count = run_count + 1
-            WHERE id = ?
-        """, (now, task_id))
-
-        conn.commit()
-        conn.close()
-
-    def add_task(
-        self,
-        name: str,
-        command: str,
-        schedule_type: str,
-        schedule_value: str,
-        description: str = ""
-    ) -> int:
-        """
-        Add a new scheduled task
-
-        Args:
-            name: Unique task name
-            command: Command to execute
-            schedule_type: 'cron', 'interval', or 'once'
-            schedule_value: Cron expression, interval in seconds, or timestamp
-            description: Optional description
-
-        Returns:
-            Task ID
-        """
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-
-        try:
-            cursor.execute("""
-                INSERT INTO scheduled_tasks (name, command, schedule_type, schedule_value, created_at, description)
-                VALUES (?, ?, ?, ?, ?, ?)
-            """, (name, command, schedule_type, schedule_value, int(datetime.now().timestamp()), description))
-
-            task_id = cursor.lastrowid
-            conn.commit()
-
-            # Schedule the task
-            task = {
-                'id': task_id,
-                'name': name,
-                'command': command,
-                'schedule_type': schedule_type,
-                'schedule_value': schedule_value
-            }
-            self._schedule_task(task)
-
-            return task_id
-
-        except sqlite3.IntegrityError:
-            raise ValueError(f"Task with name '{name}' already exists")
-        finally:
-            conn.close()
-
-    def remove_task(self, task_id: int) -> bool:
-        """Remove a scheduled task"""
-        # Remove from scheduler
-        try:
-            self.scheduler.remove_job(f"task_{task_id}")
-        except:
-            pass
-
-        # Remove from database
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM scheduled_tasks WHERE id = ?", (task_id,))
-        deleted = cursor.rowcount > 0
-        conn.commit()
-        conn.close()
-
-        return deleted
-
-    def enable_task(self, task_id: int):
-        """Enable a task"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("UPDATE scheduled_tasks SET enabled = 1 WHERE id = ?", (task_id,))
-        conn.commit()
-
-        # Get task and schedule it
-        cursor.execute("SELECT * FROM scheduled_tasks WHERE id = ?", (task_id,))
-        task = dict(cursor.fetchone())
-        conn.close()
-
-        self._schedule_task(task)
-
-    def disable_task(self, task_id: int):
-        """Disable a task"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("UPDATE scheduled_tasks SET enabled = 0 WHERE id = ?", (task_id,))
-        conn.commit()
-        conn.close()
-
-        # Remove from scheduler
-        try:
-            self.scheduler.remove_job(f"task_{task_id}")
-        except:
-            pass
-
-    def list_tasks(self) -> List[Dict[str, Any]]:
-        """List all scheduled tasks"""
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-
-        cursor.execute("SELECT * FROM scheduled_tasks ORDER BY created_at DESC")
-        tasks = [dict(row) for row in cursor.fetchall()]
-
-        conn.close()
+    def list(self) -> List[Dict[str, Any]]:
+        tasks = self._store.tasks()
+        for task in tasks:
+            job = self._scheduler.get_job(str(task["id"])) if task["enabled"] else None
+            next_run = getattr(job, "next_run_time", None)
+            task["next_run"] = int(next_run.timestamp()) if next_run else None
         return tasks
-
-    def get_task_history(self, task_id: int, limit: int = 50) -> List[Dict[str, Any]]:
-        """Get execution history for a task"""
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-
-        cursor.execute("""
-            SELECT * FROM task_history
-            WHERE task_id = ?
-            ORDER BY executed_at DESC
-            LIMIT ?
-        """, (task_id, limit))
-
-        history = [dict(row) for row in cursor.fetchall()]
-        conn.close()
-
-        return history
-
-    def shutdown(self):
-        """Shutdown the scheduler"""
-        self.scheduler.shutdown()
-
-
-# Example usage
-if __name__ == "__main__":
-    scheduler = TaskScheduler()
-
-    # Add a daily task at 2 AM
-    scheduler.add_task(
-        name="Daily Cleanup",
-        command="clean temp files",
-        schedule_type="cron",
-        schedule_value="0 2 * * *",
-        description="Clean temporary files daily"
-    )
-
-    # Add an interval task (every 5 minutes)
-    scheduler.add_task(
-        name="System Check",
-        command="status",
-        schedule_type="interval",
-        schedule_value="300",  # 300 seconds = 5 minutes
-        description="Check system status every 5 minutes"
-    )
-
-    print("Scheduler started. Tasks:", scheduler.list_tasks())

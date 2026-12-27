@@ -1,0 +1,4 @@
+# Only for "python main.py --voice". Linux also needs the PortAudio library and espeak.
+PyAudio>=0.2.14
+pyttsx3>=2.90
+SpeechRecognition>=3.10

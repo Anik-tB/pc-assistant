@@ -1,183 +1,107 @@
-"""
-Memory Store
-Stores command mappings and history in SQLite database
-"""
+"""History, routines and schedules in one SQLite file."""
 
+import json
 import sqlite3
-from typing import Dict, Any, List, Optional
-from pathlib import Path
+import threading
 import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, source TEXT NOT NULL,
+    command TEXT NOT NULL, success INTEGER NOT NULL, message TEXT NOT NULL, actions TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS routines (
+    name TEXT PRIMARY KEY COLLATE NOCASE, steps TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, command TEXT NOT NULL, kind TEXT NOT NULL,
+    value TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, approved INTEGER NOT NULL DEFAULT 0,
+    last_run INTEGER, last_success INTEGER, last_message TEXT);
+"""
 
 
 class MemoryStore:
-    """Stores command mappings and history"""
+    def __init__(self, path: Path, keep: int = 5000) -> None:
+        self._lock = threading.Lock()
+        self._keep = keep
+        path.touch(mode=0o600, exist_ok=True)
+        self._db = sqlite3.connect(str(path), check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        with self._lock, self._db:
+            self._db.executescript(SCHEMA)
 
-    def __init__(self, config: Dict[str, Any]):
-        """Initialize memory store"""
-        self.config = config
-        db_path = config.get("database", {}).get("path", "./data/commands.db")
+    def _read(self, sql: str, *values: Any) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(row) for row in self._db.execute(sql, values)]
 
-        # Create data directory if needed
-        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    def _write(self, sql: str, *values: Any) -> sqlite3.Cursor:
+        with self._lock, self._db:
+            return self._db.execute(sql, values)
 
-        self.db_path = db_path
-        self.conn = None
-        self._connect()
-        self._init_tables()
+    # ----- history
 
-    def _connect(self):
-        """Connect to database"""
-        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
+    def add_history(self, source: str, command: str, success: bool, message: str, actions: List[Dict[str, Any]]) -> None:
+        self._write("INSERT INTO history (time, source, command, success, message, actions) VALUES (?, ?, ?, ?, ?, ?)",
+                    int(time.time()), source, command[:4000], int(success), message[:4000], json.dumps(actions, default=str)[:20000])
+        self._write("DELETE FROM history WHERE id <= (SELECT MAX(id) FROM history) - ?", self._keep)
 
-    def _init_tables(self):
-        """Initialize database tables"""
-        cursor = self.conn.cursor()
+    def history(self, limit: int = 50, search: str = "") -> List[Dict[str, Any]]:
+        escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        rows = self._read("SELECT * FROM history WHERE command LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT ?",
+                          f"%{escaped}%", max(1, min(limit, 500)))
+        for row in rows:
+            row["success"] = bool(row["success"])
+            try:
+                row["actions"] = json.loads(row["actions"])
+            except ValueError:
+                row["actions"] = []
+        return rows
 
-        # Command mappings table
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS command_mappings (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                trigger_phrase TEXT NOT NULL UNIQUE,
-                command_template TEXT NOT NULL,
-                description TEXT,
-                created_date INTEGER NOT NULL
-            )
-        """)
+    def clear_history(self) -> None:
+        self._write("DELETE FROM history")
 
-        # Command history table
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS command_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_input TEXT NOT NULL,
-                intent TEXT,
-                executed_command TEXT,
-                success BOOLEAN NOT NULL,
-                output TEXT,
-                error TEXT,
-                timestamp INTEGER NOT NULL
-            )
-        """)
+    # ----- routines
 
-        self.conn.commit()
+    def save_routine(self, name: str, steps: List[str]) -> None:
+        self._write("INSERT INTO routines (name, steps) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET steps = excluded.steps",
+                    name, json.dumps(steps))
 
-    def add_mapping(self, trigger: str, command: str, description: str = "") -> bool:
-        """
-        Add a custom command mapping
+    def routines(self) -> List[Dict[str, Any]]:
+        return [{"name": r["name"], "steps": json.loads(r["steps"])} for r in self._read("SELECT * FROM routines ORDER BY name")]
 
-        Args:
-            trigger: Trigger phrase
-            command: Command template
-            description: Optional description
+    def routine(self, name: str) -> Optional[List[str]]:
+        rows = self._read("SELECT steps FROM routines WHERE name = ?", name)
+        return json.loads(rows[0]["steps"]) if rows else None
 
-        Returns:
-            True if successful, False if duplicate
-        """
-        try:
-            cursor = self.conn.cursor()
-            cursor.execute(
-                "INSERT INTO command_mappings (trigger_phrase, command_template, description, created_date) VALUES (?, ?, ?, ?)",
-                (trigger, command, description, int(time.time()))
-            )
-            self.conn.commit()
-            return True
-        except sqlite3.IntegrityError:
-            return False
+    def delete_routine(self, name: str) -> bool:
+        return self._write("DELETE FROM routines WHERE name = ?", name).rowcount > 0
 
-    def get_mapping(self, trigger: str) -> Optional[Dict[str, Any]]:
-        """
-        Get a command mapping by trigger
+    # ----- tasks
 
-        Args:
-            trigger: Trigger phrase
+    def add_task(self, name: str, command: str, kind: str, value: str, approved: bool) -> int:
+        return int(self._write("INSERT INTO tasks (name, command, kind, value, approved) VALUES (?, ?, ?, ?, ?)",
+                               name, command, kind, value, int(approved)).lastrowid or 0)
 
-        Returns:
-            Mapping dictionary or None
-        """
-        cursor = self.conn.cursor()
-        cursor.execute(
-            "SELECT * FROM command_mappings WHERE trigger_phrase = ?",
-            (trigger,)
-        )
-        row = cursor.fetchone()
+    def tasks(self) -> List[Dict[str, Any]]:
+        rows = self._read("SELECT * FROM tasks ORDER BY id")
+        for row in rows:
+            for name in ("enabled", "approved", "last_success"):
+                row[name] = None if row[name] is None else bool(row[name])
+        return rows
 
-        if row:
-            return dict(row)
-        return None
+    def task(self, task_id: int) -> Optional[Dict[str, Any]]:
+        return next((t for t in self.tasks() if t["id"] == task_id), None)
 
-    def list_mappings(self) -> List[Dict[str, Any]]:
-        """
-        List all command mappings
+    def enable_task(self, task_id: int, enabled: bool) -> None:
+        self._write("UPDATE tasks SET enabled = ? WHERE id = ?", int(enabled), task_id)
 
-        Returns:
-            List of mapping dictionaries
-        """
-        cursor = self.conn.cursor()
-        cursor.execute("SELECT * FROM command_mappings ORDER BY created_date DESC")
-        return [dict(row) for row in cursor.fetchall()]
+    def task_ran(self, task_id: int, success: bool, message: str) -> None:
+        self._write("UPDATE tasks SET last_run = ?, last_success = ?, last_message = ? WHERE id = ?",
+                    int(time.time()), int(success), message[:1000], task_id)
 
-    def delete_mapping(self, trigger: str) -> bool:
-        """
-        Delete a command mapping
+    def delete_task(self, task_id: int) -> bool:
+        return self._write("DELETE FROM tasks WHERE id = ?", task_id).rowcount > 0
 
-        Args:
-            trigger: Trigger phrase
-
-        Returns:
-            True if deleted, False if not found
-        """
-        cursor = self.conn.cursor()
-        cursor.execute("DELETE FROM command_mappings WHERE trigger_phrase = ?", (trigger,))
-        self.conn.commit()
-        return cursor.rowcount > 0
-
-    def add_history(
-        self,
-        user_input: str,
-        intent: str,
-        executed_command: str,
-        success: bool,
-        output: str = "",
-        error: str = ""
-    ):
-        """
-        Add command to history
-
-        Args:
-            user_input: Original user input
-            intent: Detected intent
-            executed_command: Command that was executed
-            success: Whether command succeeded
-            output: Command output
-            error: Error message if any
-        """
-        cursor = self.conn.cursor()
-        cursor.execute(
-            """INSERT INTO command_history
-               (user_input, intent, executed_command, success, output, error, timestamp)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (user_input, intent, executed_command, success, output, error, int(time.time()))
-        )
-        self.conn.commit()
-
-    def get_history(self, limit: int = 50) -> List[Dict[str, Any]]:
-        """
-        Get command history
-
-        Args:
-            limit: Maximum number of records
-
-        Returns:
-            List of history dictionaries
-        """
-        cursor = self.conn.cursor()
-        cursor.execute(
-            "SELECT * FROM command_history ORDER BY timestamp DESC LIMIT ?",
-            (limit,)
-        )
-        return [dict(row) for row in cursor.fetchall()]
-
-    def close(self):
-        """Close database connection"""
-        if self.conn:
-            self.conn.close()
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()

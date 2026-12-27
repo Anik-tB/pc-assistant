@@ -1,165 +1,78 @@
 """
-Voice Controller Module
-Speech recognition and text-to-speech functionality
+Speech for the command line. Recognition uses Google's web service, so what is said near the microphone while it
+is on goes to Google.
 """
 
-import speech_recognition as sr
-import pyttsx3
 import threading
-from typing import Optional, Callable
-import queue
+from typing import Any, Callable, Dict, Optional
+
+
+class VoiceError(Exception):
+    pass
+
+
+def command_after(wake_word: str, heard: str) -> Optional[str]:
+    """None: the wake word was not said. An empty text: only the wake word was said."""
+    before, found, after = heard.lower().partition(wake_word.lower())
+    return heard[len(before) + len(found):].strip(" ,.!?") if found else None
 
 
 class VoiceController:
-    """Voice command controller with speech recognition and TTS"""
-
-    def __init__(self, wake_word: str = "hey assistant"):
-        """Initialize voice controller"""
-        self.recognizer = sr.Recognizer()
-        self.microphone = sr.Microphone()
-        self.tts_engine = pyttsx3.init()
-        self.wake_word = wake_word.lower()
-
-        # Configure TTS
-        self.tts_engine.setProperty('rate', 150)  # Speed
-        self.tts_engine.setProperty('volume', 0.9)  # Volume
-
-        # Voice settings
-        voices = self.tts_engine.getProperty('voices')
-        if voices:
-            self.tts_engine.setProperty('voice', voices[0].id)  # Use first voice
-
-        # State
-        self.listening = False
-        self.command_queue = queue.Queue()
-
-        # Calibrate for ambient noise
-        with self.microphone as source:
-            self.recognizer.adjust_for_ambient_noise(source, duration=1)
-
-    def speak(self, text: str):
-        """Convert text to speech"""
+    def __init__(self, settings: Dict[str, Any]) -> None:
         try:
-            self.tts_engine.say(text)
-            self.tts_engine.runAndWait()
-        except Exception as e:
-            print(f"TTS Error: {e}")
-
-    def listen_once(self, timeout: int = 5) -> Optional[str]:
-        """
-        Listen for a single command
-
-        Args:
-            timeout: Maximum time to wait for speech
-
-        Returns:
-            Recognized text or None
-        """
+            import pyttsx3
+            import speech_recognition
+        except ImportError:
+            raise VoiceError("Voice needs more packages: pip install -r requirements-voice.txt") from None
+        self._sr = speech_recognition
+        self._wake_word = settings["wake_word"]
+        self._language = settings["language"]
+        self._stop = threading.Event()
+        self._recognizer = speech_recognition.Recognizer()
         try:
-            with self.microphone as source:
-                print("🎤 Listening...")
-                audio = self.recognizer.listen(source, timeout=timeout, phrase_time_limit=10)
+            self._microphone = speech_recognition.Microphone()
+            with self._microphone as source:
+                self._recognizer.adjust_for_ambient_noise(source, duration=1)
+        except (OSError, AttributeError) as e:
+            raise VoiceError(f"No microphone can be used: {e}") from None
+        try:
+            self._voice = pyttsx3.init()
+            self._voice.setProperty("rate", 170)
+        except Exception:  # no speech output is not a reason to stop
+            self._voice = None
 
-            try:
-                text = self.recognizer.recognize_google(audio)
-                print(f"📝 Recognized: {text}")
-                return text
-            except sr.UnknownValueError:
-                print("❌ Could not understand audio")
-                return None
-            except sr.RequestError as e:
-                print(f"❌ Recognition service error: {e}")
-                return None
+    def speak(self, text: str) -> None:
+        if self._voice is not None:
+            self._voice.say(text[:400])
+            self._voice.runAndWait()
 
-        except Exception as e:
-            print(f"❌ Microphone error: {e}")
+    def listen(self, timeout: float = 5) -> Optional[str]:
+        try:
+            with self._microphone as source:
+                audio = self._recognizer.listen(source, timeout=timeout, phrase_time_limit=12)
+            return self._recognizer.recognize_google(audio, language=self._language)
+        except (self._sr.WaitTimeoutError, self._sr.UnknownValueError):
             return None
+        except self._sr.RequestError as e:
+            raise VoiceError(f"The speech service cannot be reached: {e}") from None
 
-    def listen_for_wake_word(self, callback: Optional[Callable] = None):
-        """
-        Continuously listen for wake word
+    def confirm(self, question: str) -> bool:
+        self.speak(question + " Say yes or no.")
+        answer = (self.listen(8) or "").lower().split()
+        return bool(answer) and answer[0].strip(",.!") in ("yes", "yeah", "ok", "okay", "ha", "hae")
 
-        Args:
-            callback: Function to call when wake word detected
-        """
-        self.listening = True
+    def run(self, command: Callable[[str], None]) -> None:
+        """Waits for the wake word until stop() is called."""
+        while not self._stop.is_set():
+            heard = self.listen(3)
+            said = command_after(self._wake_word, heard) if heard else None
+            if said is None:
+                continue
+            if not said:
+                self.speak("Yes?")
+                said = self.listen(6)
+            if said:
+                command(said)
 
-        def listen_loop():
-            while self.listening:
-                text = self.listen_once(timeout=3)
-
-                if text and self.wake_word in text.lower():
-                    print(f"✅ Wake word detected!")
-                    self.speak("Yes, I'm listening")
-
-                    # Listen for actual command
-                    command = self.listen_once(timeout=5)
-
-                    if command:
-                        if callback:
-                            callback(command)
-                        else:
-                            self.command_queue.put(command)
-
-        # Start listening in background thread
-        thread = threading.Thread(target=listen_loop, daemon=True)
-        thread.start()
-
-    def stop_listening(self):
-        """Stop continuous listening"""
-        self.listening = False
-
-    def get_command(self, block: bool = True, timeout: Optional[float] = None) -> Optional[str]:
-        """
-        Get command from queue
-
-        Args:
-            block: Whether to block until command available
-            timeout: Maximum time to wait
-
-        Returns:
-            Command text or None
-        """
-        try:
-            return self.command_queue.get(block=block, timeout=timeout)
-        except queue.Empty:
-            return None
-
-    def test_microphone(self) -> bool:
-        """Test if microphone is working"""
-        try:
-            with self.microphone as source:
-                print("🎤 Testing microphone... Say something!")
-                audio = self.recognizer.listen(source, timeout=3, phrase_time_limit=3)
-                text = self.recognizer.recognize_google(audio)
-                print(f"✅ Microphone working! Heard: {text}")
-                return True
-        except Exception as e:
-            print(f"❌ Microphone test failed: {e}")
-            return False
-
-    def list_microphones(self):
-        """List available microphones"""
-        print("Available microphones:")
-        for index, name in enumerate(sr.Microphone.list_microphone_names()):
-            print(f"  {index}: {name}")
-
-
-# Example usage
-if __name__ == "__main__":
-    voice = VoiceController()
-
-    # Test microphone
-    voice.test_microphone()
-
-    # List available microphones
-    voice.list_microphones()
-
-    # Test TTS
-    voice.speak("Voice controller initialized successfully")
-
-    # Listen for a single command
-    print("\nSay a command:")
-    command = voice.listen_once()
-    if command:
-        voice.speak(f"You said: {command}")
+    def stop(self) -> None:
+        self._stop.set()

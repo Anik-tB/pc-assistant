@@ -1,91 +1,37 @@
-import { createTheme, alpha } from '@mui/material';
+import { createTheme } from '@mui/material/styles'
 
 export const theme = createTheme({
-  palette: {
-    mode: 'dark',
-    background: {
-      default: '#070C16',
-      paper: 'rgba(11, 20, 38, 0.65)',
+  cssVariables: { colorSchemeSelector: 'media' },
+  colorSchemes: {
+    light: {
+      palette: {
+        primary: { main: '#1f6fca' },
+        success: { main: '#0a7d1c' },
+        warning: { main: '#9a6200' },
+        error: { main: '#c62828' },
+        background: { default: '#f4f6f9', paper: '#ffffff' },
+      },
     },
-    primary: {
-      main: '#00F0FF', // Cyber Cyan
-      light: '#5cffff',
-      dark: '#00b8cc',
+    dark: {
+      palette: {
+        primary: { main: '#5aa7f5' },
+        success: { main: '#4fd062' },
+        warning: { main: '#fbb315' },
+        error: { main: '#ff7b7b' },
+        background: { default: '#0e1420', paper: '#161e2c' },
+      },
     },
-    secondary: {
-      main: '#FF003C', // Neon Magenta
-      light: '#ff4c6c',
-      dark: '#c2002e',
-    },
-    success: {
-      main: '#00FF66', // Neon Green
-    },
-    error: {
-      main: '#FF003C',
-    },
-    text: {
-      primary: '#FFFFFF',
-      secondary: 'rgba(255, 255, 255, 0.7)',
-    }
   },
+  shape: { borderRadius: 10 },
   typography: {
-    fontFamily: '"Inter", "Roboto", "Helvetica", "Arial", sans-serif',
-    h2: {
-      fontWeight: 800,
-      letterSpacing: '-0.02em',
-    },
-    h5: {
-      fontWeight: 700,
-      letterSpacing: '-0.01em',
-    },
-    h6: {
-      fontWeight: 600,
-    },
-    button: {
-      fontWeight: 600,
-      textTransform: 'none',
-      letterSpacing: '0.02em',
-    }
-  },
-  shape: {
-    borderRadius: 16,
+    fontFamily: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+    button: { textTransform: 'none', fontWeight: 600 },
+    h6: { fontSize: '1rem', fontWeight: 650 },
   },
   components: {
-    MuiCard: {
-      styleOverrides: {
-        root: {
-          backdropFilter: 'blur(20px)',
-          border: '1px solid rgba(0, 240, 255, 0.1)',
-          backgroundImage: 'linear-gradient(to bottom right, rgba(255,255,255,0.02), rgba(255,255,255,0))',
-          boxShadow: '0 8px 32px 0 rgba(0, 240, 255, 0.05)',
-        }
-      }
-    },
-    MuiPaper: {
-      styleOverrides: {
-        root: {
-          backdropFilter: 'blur(20px)',
-          border: '1px solid rgba(255, 255, 255, 0.05)',
-        }
-      }
-    },
-    MuiButton: {
-      styleOverrides: {
-        root: {
-          borderRadius: 8,
-          transition: 'all 0.3s ease',
-        },
-        containedPrimary: {
-          background: 'linear-gradient(135deg, #00F0FF 0%, #0080FF 100%)',
-          color: '#070C16',
-          boxShadow: '0 4px 20px rgba(0, 240, 255, 0.4)',
-          '&:hover': {
-            background: 'linear-gradient(135deg, #5cffff 0%, #00b8cc 100%)',
-            boxShadow: '0 6px 25px rgba(0, 240, 255, 0.6)',
-            transform: 'translateY(-2px)',
-          }
-        }
-      }
-    }
-  }
-});
+    MuiPaper: { defaultProps: { variant: 'outlined' }, styleOverrides: { root: { backgroundImage: 'none' } } },
+  },
+})
+
+/** Colors of the two lines, checked for color blindness on both backgrounds. */
+export const SERIES = { light: { cpu: '#257de0', ram: '#f47230' }, dark: { cpu: '#338ced', ram: '#e76624' } }
